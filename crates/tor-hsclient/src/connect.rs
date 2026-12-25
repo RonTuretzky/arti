@@ -799,23 +799,36 @@ impl<'c, R: Runtime, M: MocksForConnect<R>> Context<'c, R, M> {
             .await?
             .map_err(DescriptorErrorDetail::Circuit)?;
 
-        let request_future =
-            tor_dirclient::send_request(self.runtime, &request, &mut stream, source);
-        let response = self
-            .runtime
-            .timeout(timeout_roundtrip, request_future)
-            .await?
-            .map_err(|dir_error| match dir_error {
-                tor_dirclient::Error::RequestFailed(rfe) => DescriptorErrorDetail::from(rfe.error),
-                tor_dirclient::Error::CircMgr(ce) => into_internal!(
-                    "tor-dirclient complains about circmgr going wrong but we gave it a stream"
-                )(ce)
-                .into(),
-                other => into_internal!(
-                    "tor-dirclient gave unexpected error, tor-hsclient code needs updating"
-                )(other)
-                .into(),
-            })?;
+        // A circuit round trip bounds the request/head phase. The body uses
+        // tor-dirclient's existing fixed timer, not the circuit estimate.
+        let request_started = self.runtime.now();
+        let response = tor_dirclient::send_request_with_header_timeout(
+            self.runtime,
+            &request,
+            &mut stream,
+            source,
+            timeout_roundtrip,
+        )
+        .await
+        .map_err(|dir_error| match dir_error {
+            // Keep the former outer-timeout category and retry-error precedence.
+            // Directory errors before that boundary retain their original category.
+            tor_dirclient::Error::RequestFailed(rfe)
+                if matches!(rfe.error, tor_dirclient::RequestError::DirTimeout)
+                    && self.runtime.now().duration_since(request_started) >= timeout_roundtrip =>
+            {
+                DescriptorErrorDetail::Timeout
+            }
+            tor_dirclient::Error::RequestFailed(rfe) => DescriptorErrorDetail::from(rfe.error),
+            tor_dirclient::Error::CircMgr(ce) => into_internal!(
+                "tor-dirclient complains about circmgr going wrong but we gave it a stream"
+            )(ce)
+            .into(),
+            other => into_internal!(
+                "tor-dirclient gave unexpected error, tor-hsclient code needs updating"
+            )(other)
+            .into(),
+        })?;
 
         let desc_text = response.into_output_string().map_err(|rfe| rfe.error)?;
         let hsc_desc_enc = self.secret_keys.keys.ks_hsc_desc_enc.as_ref();

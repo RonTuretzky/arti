@@ -268,6 +268,42 @@ where
     S: AsyncRead + AsyncWrite + Send + Unpin,
     SP: SleepProvider,
 {
+    send_request_inner(runtime, req, stream, source, None).await
+}
+
+/// Send a directory request with a deadline for writing, flushing and reading headers.
+///
+/// After successful headers, the body uses the existing fixed body-read timeout.
+/// A circuit round-trip estimate bounds the exchange, not bulk transfer.
+/// No timeout is reset by progress, and this function performs no retries.
+pub async fn send_request_with_header_timeout<R, S, SP>(
+    runtime: &SP,
+    req: &R,
+    stream: &mut S,
+    source: Option<SourceInfo>,
+    header_timeout: Duration,
+) -> Result<DirResponse>
+where
+    R: request::Requestable + ?Sized,
+    S: AsyncRead + AsyncWrite + Send + Unpin,
+    SP: SleepProvider,
+{
+    send_request_inner(runtime, req, stream, source, Some(header_timeout)).await
+}
+
+/// Shared implementation; ordinary directory callers retain their policy.
+async fn send_request_inner<R, S, SP>(
+    runtime: &SP,
+    req: &R,
+    stream: &mut S,
+    source: Option<SourceInfo>,
+    header_timeout: Option<Duration>,
+) -> Result<DirResponse>
+where
+    R: request::Requestable + ?Sized,
+    S: AsyncRead + AsyncWrite + Send + Unpin,
+    SP: SleepProvider,
+{
     let wrap_err = |error| {
         Error::RequestFailed(RequestFailedError {
             source: source.clone(),
@@ -282,25 +318,34 @@ where
     let method = req.method().clone();
     let encoded = util::encode_request(&req);
 
-    // Write the request.
-    for chunk in encoded.iter() {
+    let request_head = async {
+        // Write the request.
+        for chunk in encoded.iter() {
+            stream
+                .write_all(chunk)
+                .await
+                .map_err(RequestError::from)
+                .map_err(wrap_err)?;
+        }
         stream
-            .write_all(chunk)
+            .flush()
             .await
             .map_err(RequestError::from)
             .map_err(wrap_err)?;
-    }
-    stream
-        .flush()
-        .await
-        .map_err(RequestError::from)
-        .map_err(wrap_err)?;
 
-    let mut buffered = BufReader::new(stream);
+        let mut buffered = BufReader::new(stream);
 
-    // Handle the response
-    // TODO: should there be a separate timeout here?
-    let header = read_headers(&mut buffered).await.map_err(wrap_err)?;
+        // Handle the response
+        let header = read_headers(&mut buffered).await.map_err(wrap_err)?;
+        Ok::<_, Error>((buffered, header))
+    };
+    let (buffered, header) = match header_timeout {
+        Some(budget) => runtime
+            .timeout(budget, request_head)
+            .await
+            .map_err(|_| wrap_err(RequestError::DirTimeout))??,
+        None => request_head.await?,
+    };
     if header.status != Some(200) {
         return Ok(DirResponse::new(
             method,
@@ -965,3 +1010,6 @@ mod test {
         ));
     }
 }
+
+#[cfg(all(test, feature = "hs-client"))]
+mod descriptor_deadline;
