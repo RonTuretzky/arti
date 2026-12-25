@@ -1,0 +1,6 @@
+[workspace]
+resolver = "2"
+members = ["crates/tor-dirclient", "crates/tor-hsclient"]
+
+[patch.crates-io]
+tor-dirclient = { path = "crates/tor-dirclient" }
